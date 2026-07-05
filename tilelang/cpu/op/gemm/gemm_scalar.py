@@ -6,6 +6,8 @@ from tvm.target import Target
 from tvm.ir import Range
 from tvm import tirx
 
+from tilelang.cpu.layout_utils import infer_fragment_operand_layouts
+
 
 GEMM_INST_SCALAR = "cpu.scalar"
 
@@ -14,7 +16,11 @@ class GemmScalar(GemmBase):
     """CPU scalar fallback: triple nested loop gemm."""
 
     def infer_layout(self, target: Target, thread_nums: int):
-        return {}
+        # Provide fragment layouts so LayoutInference succeeds for kernels that
+        # use T.alloc_fragment (FlashAttention).  LLVM RVV vectorization is
+        # applied later by VectorizeLoop on the lowered scalar loops.
+        del target, thread_nums
+        return infer_fragment_operand_layouts([self.A, self.B, self.C])
 
     def lower(
         self,

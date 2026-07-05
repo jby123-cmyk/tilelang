@@ -13,6 +13,12 @@ namespace tl {
 
 bool TargetIsCPU(Target target);
 
+/*! \brief True when target is llvm with the RISC-V V extension (RVV). */
+bool TargetIsLLVMRVV(Target target);
+
+/*! \brief LLVM vector register width in bits (VLEN), e.g. 4096 for +zvl4096b. */
+int TargetLLVMVectorWidthBits(Target target);
+
 } // namespace tl
 } // namespace tvm
 

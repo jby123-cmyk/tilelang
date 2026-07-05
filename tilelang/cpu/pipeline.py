@@ -31,8 +31,13 @@ def CPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LayoutReducer()(mod)
 
     mod = tilelang.transform.IfStmtBinding()(mod)
-    mod = tilelang.transform.PipelinePlanning()(mod)
-    mod = tilelang.transform.InjectSoftwarePipeline()(mod)
+    # Software pipelining (T.Pipelined num_stages>0) merges shared tiles into
+    # multi-dimensional buffers (e.g. K_shared -> [stages, block_N, D]).  The
+    # CPU GemmScalar path indexes 2D tiles and breaks on LLVM.  Skip pipeline
+    # injection for llvm; RVV latency hiding uses LLVM's own scheduling.
+    if target.kind.name != "llvm":
+        mod = tilelang.transform.PipelinePlanning()(mod)
+        mod = tilelang.transform.InjectSoftwarePipeline()(mod)
     mod = tilelang.transform.Simplify()(mod)
 
     mod = tilelang.transform.LayoutInference()(mod)

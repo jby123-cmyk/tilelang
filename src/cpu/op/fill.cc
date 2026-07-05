@@ -4,12 +4,9 @@
  */
 
 #include "op/fill.h"
-#include <tvm/runtime/logging.h>
 
+#include "backend/common/op/fill.h"
 #include "backend/common/target_utils.h"
-#include "op/utils.h"
-#include "transform/loop_partition.h"
-#include "transform/loop_vectorize.h"
 
 namespace tvm {
 namespace tl {
@@ -19,15 +16,9 @@ namespace cpu {
 struct Fill {
   static Stmt Lower(const FillNode &op, const LowerArgs &T,
                     arith::Analyzer *analyzer) {
-    if (IsLocalBuffer(op.dst, true) || IsGlobalBuffer(op.dst)) {
-      auto init_loop = op.MakeSIMTLoop(analyzer);
-      auto vectorized_loop = VectorizeLoop(init_loop, analyzer, T.layout_map);
-      return PragmaUnrollLoop(vectorized_loop);
-    }
-
-    LOG(FATAL) << "CPU fill only supports local and global buffers, but got "
-               << "dst scope `" << op.dst.scope() << "`.";
-    return Stmt();
+    // Reuse the shared fill lowerer: supports local.fragment (FlashAttention
+    // accumulators), shared, local, and global scopes with vectorization.
+    return backend::Fill::Lower(op, T, analyzer);
   }
 };
 

@@ -368,13 +368,15 @@ private:
     // Begin a new workspace collection frame for this block scope
     workspace_stack_.emplace_back();
 
-    auto block = Downcast<SBlock>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
-    auto block_ptr = block.CopyOnWrite();
-    for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
-      auto buffer = block->alloc_buffers[i];
+    // Promote fragment/shared tile allocs to local before lowering tile ops
+    // inside this block.  Doing this after VisitStmt_ leaves copy/gemm lowers
+    // pointing at shared.dyn buffers on CPU.
+    for (const auto &buffer : op->alloc_buffers) {
       if (buffer_remap_.count(buffer)) {
-        block_ptr->alloc_buffers.Set(i, buffer_remap_[buffer]);
-      } else if (IsFragmentBuffer(buffer)) {
+        continue;
+      }
+      if (IsFragmentBuffer(buffer) ||
+          (TargetIsCPU(target_) && IsSharedBuffer(buffer))) {
         const auto *ptr_type =
             TVM_TYPE_AS(buffer->data->type_annotation, PointerTypeNode);
         Type new_type = PointerType(ptr_type->element_type, "local");
@@ -390,7 +392,19 @@ private:
                        buffer->data_alignment, buffer->offset_factor,
                        buffer->buffer_type);
         buffer_remap_.Set(buffer, new_buf);
-        block_ptr->alloc_buffers.Set(i, new_buf);
+        buffer_data_to_buffer_.Set(new_var, new_buf);
+        if (layout_map_.count(buffer)) {
+          layout_map_.Set(new_buf, layout_map_[buffer]);
+        }
+      }
+    }
+
+    auto block = Downcast<SBlock>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
+    auto block_ptr = block.CopyOnWrite();
+    for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
+      auto buffer = block->alloc_buffers[i];
+      if (buffer_remap_.count(buffer)) {
+        block_ptr->alloc_buffers.Set(i, buffer_remap_[buffer]);
       }
     }
     // Attach any workspaces requested within this block to its alloc_buffers
@@ -1023,10 +1037,13 @@ private:
     }
     auto buffer = load->buffer;
     if (buffer_remap_.count(buffer)) {
-      auto new_indices = layout_map_[buffer]->Forward(load->indices);
       auto new_buffer = buffer_remap_[load->buffer];
-      layout_remap_.Set(new_buffer, layout_map_[load->buffer]);
-      return BufferLoad(new_buffer, new_indices);
+      if (layout_map_.count(buffer)) {
+        auto new_indices = layout_map_[buffer]->Forward(load->indices);
+        layout_remap_.Set(new_buffer, layout_map_[load->buffer]);
+        return BufferLoad(new_buffer, new_indices);
+      }
+      return BufferLoad(new_buffer, load->indices);
     } else if (var_remap_.count(buffer->data)) {
       auto new_buffer = Buffer(
           var_remap_[buffer->data], buffer->dtype, buffer->shape,
@@ -1041,10 +1058,13 @@ private:
     auto store = Downcast<BufferStore>(IRMutatorWithAnalyzer::VisitStmt_(op));
     auto buffer = store->buffer;
     if (buffer_remap_.count(buffer)) {
-      auto new_indices = layout_map_[buffer]->Forward(store->indices);
       auto new_buffer = buffer_remap_[store->buffer];
-      layout_remap_.Set(new_buffer, layout_map_[store->buffer]);
-      return BufferStore(new_buffer, store->value, new_indices);
+      if (layout_map_.count(buffer)) {
+        auto new_indices = layout_map_[buffer]->Forward(store->indices);
+        layout_remap_.Set(new_buffer, layout_map_[store->buffer]);
+        return BufferStore(new_buffer, store->value, new_indices);
+      }
+      return BufferStore(new_buffer, store->value, store->indices);
     } else if (var_remap_.count(buffer->data)) {
       auto new_buffer = Buffer(
           var_remap_[buffer->data], buffer->dtype, buffer->shape,

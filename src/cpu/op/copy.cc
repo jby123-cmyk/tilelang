@@ -6,21 +6,32 @@
 #include "op/copy.h"
 
 #include "backend/common/target_utils.h"
+#include "layout/layout.h"
+#include "op/utils.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
+using namespace ffi;
 
 namespace cpu {
 
 struct Copy {
   static LayoutMap InferLayout(const CopyNode &op, const LayoutInferArgs &T,
                                InferLevel level) {
-    (void)op;
-    (void)T;
-    (void)level;
-    return {};
+    if (level >= InferLevel::kStrict) {
+      return {};
+    }
+    // Propagate fragment layouts for dtype casts / copies (e.g. acc_s ->
+    // acc_s_cast in FlashAttention).  Without this LayoutInference fails because
+    // CPU copy otherwise returns {}.
+    LayoutMap result;
+    if (IsFragmentBuffer(op.dst) && T.layout_map.count(op.src) &&
+        !T.layout_map.count(op.dst)) {
+      result.Set(op.dst, T.layout_map[op.src]);
+    }
+    return result;
   }
 
   static Stmt Lower(const CopyNode &op, const LowerArgs &T,

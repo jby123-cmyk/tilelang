@@ -176,9 +176,20 @@ public:
     bool disable_vectorize_256 = tl_config::Vectorize256Disabled();
     bool verbose = tl_config::VectorizePlannerVerboseEnabled();
 
-    if (TargetSupportVectorize256(Target::Current(false)) &&
-        !disable_vectorize_256 &&
-        VectorizeFindMemoryAccess::MaySupportVectorize256(node)) {
+    Target target = Target::Current(false);
+    if (TargetIsLLVMRVV(target)) {
+      // Use the full hardware VLEN from +zvl*b / vector-width (e.g. 4096 for
+      // AraXL 4-lane).  vector_load_bits_max_ is in bits; downstream lane math
+      // divides by dtype.bits() to get elements per vector load/store.
+      int vlen_bits = TargetLLVMVectorWidthBits(target);
+      if (vlen_bits <= 0) {
+        vlen_bits = 128;
+      }
+      vector_load_bits_max_ = initial_vector_size_ = loop_extent_vector_size_ =
+          vlen_bits;
+    } else if (TargetSupportVectorize256(target) &&
+               !disable_vectorize_256 &&
+               VectorizeFindMemoryAccess::MaySupportVectorize256(node)) {
       vector_load_bits_max_ = initial_vector_size_ = loop_extent_vector_size_ =
           256;
     } else {

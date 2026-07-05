@@ -19,6 +19,7 @@ namespace cpu {
 namespace {
 
 constexpr const char *kCPUScalar = "cpu.scalar";
+constexpr const char *kCPUVector = "cpu.vector";
 
 } // namespace
 
@@ -26,7 +27,11 @@ struct Gemm {
   static String SelectInst(const GemmNode &op, int block_size, Target target) {
     (void)op;
     (void)block_size;
-    (void)target;
+    // LLVM targets use the RVV-oriented GemmVector Python lowering; plain C
+    // targets keep the scalar triple-loop fallback.
+    if (target.defined() && target->kind->name == "llvm") {
+      return kCPUVector;
+    }
     return kCPUScalar;
   }
 

@@ -24,12 +24,13 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
   static bool SupportsFp16Bf16NanReduce(Target) { return false; }
 
   static int GetPreferedVectorizedSize(DataType dt, Target target) {
-    (void)target;
-    if (dt.is_float() && dt.bits() == 32) {
-      return 4;
+    if (!dt.is_scalar()) {
+      return 1;
     }
-    if (dt.is_float() && dt.bits() == 64) {
-      return 2;
+    int bits = TargetLLVMVectorWidthBits(target);
+    if (bits > 0 && dt.bits() > 0) {
+      int vl = bits / dt.bits();
+      return std::max(1, vl);
     }
     return 1;
   }

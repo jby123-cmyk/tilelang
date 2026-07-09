@@ -17,13 +17,16 @@
 #include "op/utils.h"
 #include "tir/transforms/ir_utils.h"
 #include "transform/loop_partition.h"
+#include "backend/common/target_utils.h"
 
+#include <tvm/ffi/function.h>
 #include <tvm/arith/iter_affine_map.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -147,13 +150,44 @@ inline PrimExpr MakeInitValue(const ReduceOpNode &op, int vsize = 1) {
   return Broadcast(scalar, vsize);
 }
 
+inline PrimExpr RVVScalableLaneCount(int vscale_factor) {
+  return Mul(Call(DataType::Int(32), tirx::builtin::vscale(), {}),
+             Integer(vscale_factor));
+}
+
+struct RVVPackSpec {
+  int elem_count;
+  int vscale_factor;
+  DataType vec_dtype;
+  PrimExpr lane_count;
+};
+
+inline std::optional<RVVPackSpec> MakeRVVPackSpec(DataType scalar_dtype,
+                                                    int elem_count,
+                                                    Target target) {
+  if (!TargetIsLLVMRVV(target) || elem_count <= 1 ||
+      !scalar_dtype.is_scalar()) {
+    return std::nullopt;
+  }
+  int vlen_bits = TargetLLVMVectorWidthBits(target);
+  if (vlen_bits <= 0) {
+    return std::nullopt;
+  }
+  // LLVM RVV LMUL=1 grouping: (64/SEW) * vscale elements per register.
+  int min_factor = 64 / scalar_dtype.bits();
+  int vscale = vlen_bits / 64;
+  int factor = min_factor;
+  while (vscale * factor < elem_count) {
+    factor <<= 1;
+  }
+  return RVVPackSpec{elem_count, factor,
+                     scalar_dtype.with_scalable_vscale_factor(factor),
+                     RVVScalableLaneCount(factor)};
+}
+
 inline PrimExpr MakeReduce(const ReduceOpNode &op, int vsize,
                            const PrimExpr &acc, const PrimExpr &b) {
-  if (vsize != 1 && vsize != 2) {
-    LOG(FATAL) << "Unsupported reduce vector size: " << vsize;
-    return PrimExpr();
-  }
-
+  ICHECK_GE(vsize, 1);
   PrimExpr rhs = b;
   if (acc->dtype != rhs->dtype) {
     rhs = Cast(acc->dtype, rhs);
@@ -187,23 +221,272 @@ inline PrimExpr MakeReduce(const ReduceOpNode &op, int vsize,
     return PrimExpr();
   }
 
+  const bool use_half2_intrin = vsize == 2 && (acc.dtype().is_float16() ||
+                                               acc.dtype().is_bfloat16());
+  if (use_half2_intrin) {
+    if (op.type->isSum()) {
+      return Call(acc.dtype(), tl::add2(), {acc, rhs});
+    } else if (op.type->isAbsSum()) {
+      return Call(acc.dtype(), tl::add2(),
+                  {acc, Call(acc.dtype(), tl::abs2(), {rhs})});
+    } else if (op.type->isMax()) {
+      return Call(acc.dtype(), op.nan_propagate ? tl::max2_nan() : tl::max2(),
+                  {acc, rhs});
+    } else if (op.type->isMin()) {
+      return Call(acc.dtype(), op.nan_propagate ? tl::min2_nan() : tl::min2(),
+                  {acc, rhs});
+    } else if (op.type->isAbsMax()) {
+      return Call(acc.dtype(), op.nan_propagate ? tl::max2_nan() : tl::max2(),
+                  {acc, Call(acc.dtype(), tl::abs2(), {rhs})});
+    }
+    LOG(FATAL) << "Unsupported packed reduce type: " << op.type->type;
+    return PrimExpr();
+  }
+
+  if (acc.dtype().is_fixed_length_vector()) {
+    ICHECK_EQ(acc.dtype().lanes(), vsize);
+    ICHECK_EQ(rhs.dtype().lanes(), vsize);
+  } else {
+    ICHECK(acc.dtype().is_scalable_vector());
+    ICHECK(rhs.dtype() == acc.dtype());
+  }
   if (op.type->isSum()) {
-    return Call(acc.dtype(), tl::add2(), {acc, rhs});
+    return acc + rhs;
   } else if (op.type->isAbsSum()) {
-    return Call(acc.dtype(), tl::add2(),
-                {acc, Call(acc.dtype(), tl::abs2(), {rhs})});
+    return acc + Max(rhs, -rhs);
   } else if (op.type->isMax()) {
-    return Call(acc.dtype(), op.nan_propagate ? tl::max2_nan() : tl::max2(),
-                {acc, rhs});
+    return Max(acc, rhs);
   } else if (op.type->isMin()) {
-    return Call(acc.dtype(), op.nan_propagate ? tl::min2_nan() : tl::min2(),
-                {acc, rhs});
+    return Min(acc, rhs);
   } else if (op.type->isAbsMax()) {
-    return Call(acc.dtype(), op.nan_propagate ? tl::max2_nan() : tl::max2(),
-                {acc, Call(acc.dtype(), tl::abs2(), {rhs})});
+    return Max(acc, Max(rhs, -rhs));
   }
   LOG(FATAL) << "Unsupported packed reduce type: " << op.type->type;
   return PrimExpr();
+}
+
+inline bool SupportsPackedReduce(const ReduceOpNode &op, int vsize) {
+  if (vsize <= 1) {
+    return false;
+  }
+  return op.type->isSum() || op.type->isAbsSum() || op.type->isMax() ||
+         op.type->isMin() || op.type->isAbsMax();
+}
+
+inline int PickPackVectorSize(int64_t extent, int preferred_vsize) {
+  if (extent <= 1 || preferred_vsize <= 1) {
+    return 1;
+  }
+  const int limit = static_cast<int>(std::min<int64_t>(preferred_vsize, extent));
+  int vsize = 1;
+  for (int cand = 1; cand <= limit; cand <<= 1) {
+    if (extent % cand == 0) {
+      vsize = cand;
+    }
+  }
+  return vsize > 1 ? vsize : 1;
+}
+
+inline int64_t LookupLLVMIntrinsicId(const char *name) {
+  static auto lookup = tvm::ffi::Function::GetGlobalRequired(
+      "target.llvm_lookup_intrinsic_id");
+  return lookup(std::string(name)).cast<int64_t>();
+}
+
+inline PrimExpr CallLLVMIntrinsic(const DataType &dtype, const char *name,
+                                  ffi::Array<PrimExpr> args) {
+  int64_t id = LookupLLVMIntrinsicId(name);
+  ICHECK_GT(id, 0) << "Unknown llvm intrinsic: " << name;
+  ffi::Array<PrimExpr> call_args = {
+      IntImm(DataType::UInt(32), static_cast<int>(id))};
+  for (const PrimExpr &arg : args) {
+    call_args.push_back(arg);
+  }
+  return Call(dtype, tirx::builtin::call_llvm_intrin(), call_args);
+}
+
+inline bool SupportsRVVFredFold(const ReduceOpNode &op, DataType vec_dtype) {
+  if (!vec_dtype.is_float()) {
+    return false;
+  }
+  return op.type->isSum() || op.type->isAbsSum() || op.type->isMax() ||
+         op.type->isMin() || op.type->isAbsMax();
+}
+
+inline PrimExpr RVVAbsVector(const PrimExpr &vec) {
+  DataType vec_dtype = vec.dtype();
+  ICHECK(vec_dtype.is_float());
+  return Max(vec, -vec);
+}
+
+inline const char *RVVFredIntrinsicName(const ReduceOpNode &op) {
+  if (op.type->isSum() || op.type->isAbsSum()) {
+    return "llvm.riscv.vfredusum";
+  }
+  if (op.type->isMax() || op.type->isAbsMax()) {
+    return "llvm.riscv.vfredmax";
+  }
+  if (op.type->isMin()) {
+    return "llvm.riscv.vfredmin";
+  }
+  return nullptr;
+}
+
+inline std::optional<RVVPackSpec> TryRVVPackedFredSpec(const ReduceOpNode &op,
+                                                       int elem_count,
+                                                       Target target) {
+  if (!TargetIsLLVMRVV(target) || elem_count <= 1) {
+    return std::nullopt;
+  }
+  if (!SupportsRVVFredFold(op, op.dst->dtype)) {
+    return std::nullopt;
+  }
+  if (RVVFredIntrinsicName(op) == nullptr) {
+    return std::nullopt;
+  }
+  return MakeRVVPackSpec(op.dst->dtype, elem_count, target);
+}
+
+inline PrimExpr RVVApplyAbsIfNeeded(const ReduceOpNode &op,
+                                    const PrimExpr &vec) {
+  if (op.type->isAbsSum() || op.type->isAbsMax()) {
+    return RVVAbsVector(vec);
+  }
+  return vec;
+}
+
+inline DataType RVVFredRedDtype(DataType scalar_dtype, const RVVPackSpec &spec) {
+  int red_factor = std::max(spec.vscale_factor / 2, 2);
+  return scalar_dtype.with_scalable_vscale_factor(red_factor);
+}
+
+inline PrimExpr RVVZeroPassthroughVec(const DataType &vec_dtype) {
+  ICHECK(vec_dtype.is_scalable_vector());
+  return Broadcast(make_zero(vec_dtype.element_of()),
+                   RVVScalableLaneCount(vec_dtype.vscale_factor()));
+}
+
+inline PrimExpr MakeRVVFredInitVec(const ReduceOpNode &op,
+                                   const RVVPackSpec &spec) {
+  DataType red_dtype = RVVFredRedDtype(op.dst->dtype, spec);
+  return CallLLVMIntrinsic(
+      red_dtype, "llvm.riscv.vfmv.v.f",
+      {RVVZeroPassthroughVec(red_dtype), MakeInitValue(op),
+       make_const(DataType::UInt(64), spec.elem_count)});
+}
+
+inline PrimExpr RVVApplyFred(const ReduceOpNode &op, const PrimExpr &vec_input,
+                             const RVVPackSpec &spec,
+                             const PrimExpr &init_vec) {
+  DataType scalar_dtype = op.dst->dtype;
+  const char *fred_name = RVVFredIntrinsicName(op);
+  ICHECK(fred_name != nullptr);
+
+  DataType red_dtype = RVVFredRedDtype(scalar_dtype, spec);
+  PrimExpr vl = make_const(DataType::UInt(64), spec.elem_count);
+
+  ffi::Array<PrimExpr> fred_args{init_vec, vec_input, init_vec};
+  if (op.type->isSum() || op.type->isAbsSum()) {
+    fred_args.push_back(make_const(DataType::UInt(64), 7));
+  }
+  fred_args.push_back(vl);
+
+  PrimExpr red_vec = CallLLVMIntrinsic(red_dtype, fred_name, fred_args);
+  return CallLLVMIntrinsic(scalar_dtype, "llvm.riscv.vfmv.f.s", {red_vec});
+}
+
+inline PrimExpr RVVVleFromPtr(DataType scalar_dtype, const PrimExpr &ptr,
+                              const RVVPackSpec &spec) {
+  (void)scalar_dtype;
+  return CallLLVMIntrinsic(
+      spec.vec_dtype, "llvm.riscv.vle",
+      {RVVZeroPassthroughVec(spec.vec_dtype), ptr,
+       make_const(DataType::Int(64), spec.elem_count)});
+}
+
+inline PrimExpr RVVFoldScalableVec(const ReduceOpNode &op, PrimExpr vec_input,
+                                   const RVVPackSpec &spec,
+                                   const PrimExpr &init_vec) {
+  return RVVApplyFred(op, RVVApplyAbsIfNeeded(op, vec_input), spec, init_vec);
+}
+
+inline PrimExpr RVVFoldFromPtr(const ReduceOpNode &op, const PrimExpr &ptr,
+                               const RVVPackSpec &spec,
+                               const PrimExpr &init_vec) {
+  DataType scalar_dtype = op.dst->dtype;
+  PrimExpr vec = RVVVleFromPtr(scalar_dtype, ptr, spec);
+  return RVVFoldScalableVec(op, vec, spec, init_vec);
+}
+
+inline PrimExpr RVVFoldFromPackBuffer(const ReduceOpNode &op,
+                                      const Buffer &pack_buf,
+                                      const Array<PrimExpr> &red_indices,
+                                      const RVVPackSpec &spec,
+                                      const PrimExpr &init_vec) {
+  PrimExpr ptr = Call(DataType::Handle(), builtin::address_of(),
+                      {BufferLoad(pack_buf, red_indices)});
+  return RVVFoldFromPtr(op, ptr, spec, init_vec);
+}
+
+inline PrimExpr RVVFoldFromSrcChunk(const ReduceOpNode &op,
+                                    const Buffer &src_buf,
+                                    const Array<PrimExpr> &chunk_start_indices,
+                                    const RVVPackSpec &spec,
+                                    const PrimExpr &init_vec) {
+  PrimExpr ptr = Call(DataType::Handle(), builtin::address_of(),
+                      {BufferLoad(src_buf, chunk_start_indices)});
+  return RVVFoldFromPtr(op, ptr, spec, init_vec);
+}
+
+inline Array<PrimExpr> ChunkStartIndices(const Array<PrimExpr> &src_indices,
+                                         const Var &inner_var) {
+  Array<PrimExpr> result = src_indices;
+  result.Set(result.size() - 1,
+             Substitute(src_indices.back(), {{inner_var, Integer(0)}}));
+  return result;
+}
+
+// Fold a fixed-width packed vector (e.g. float32x128) to a scalar after the
+// vertical can_pack reduce. LLVM Shuffle codegen requires compile-time constant
+// lane indices, so we must not use a runtime loop variable like reduce_lane.
+inline PrimExpr FoldPackedVectorToScalar(const ReduceOpNode &op,
+                                         const PrimExpr &acc_vec) {
+  int lanes = acc_vec.dtype().lanes();
+  ICHECK_GT(lanes, 1);
+
+  std::vector<PrimExpr> elems(static_cast<size_t>(lanes));
+  for (int k = 0; k < lanes; ++k) {
+    elems[static_cast<size_t>(k)] = Shuffle::ExtractElement(acc_vec, k);
+  }
+
+  int active = lanes;
+  while (active > 1) {
+    const int half = active / 2;
+    for (int i = 0; i < half; ++i) {
+      elems[static_cast<size_t>(i)] =
+          MakeReduce(op, 1, elems[static_cast<size_t>(i)],
+                     elems[static_cast<size_t>(i + half)]);
+    }
+    active = half;
+  }
+  return elems[0];
+}
+
+inline PrimExpr EmitPackedHorizontalFold(const ReduceOpNode &op, Target target,
+                                         int vsize, const Buffer &pack_buf,
+                                         const Array<PrimExpr> &red_indices,
+                                         const PrimExpr &rvv_init_vec) {
+  if (auto spec = TryRVVPackedFredSpec(op, vsize, target)) {
+    return RVVFoldFromPackBuffer(op, pack_buf, red_indices, spec.value(),
+                                 rvv_init_vec);
+  }
+  PrimExpr vec = BufferLoad(pack_buf, red_indices);
+  vec = RVVApplyAbsIfNeeded(op, vec);
+  return FoldPackedVectorToScalar(op, vec);
+}
+
+inline bool TryRVVFredFold(Target target) {
+  return TargetIsLLVMRVV(target);
 }
 
 inline std::optional<std::string> MakeCodegenReducer(const ReduceOpNode &op,
@@ -411,27 +694,79 @@ template <typename Impl> struct ReduceLowerer {
       bool can_pack = false;
       bool need_pack_buffer = false;
       bool need_batch_pack_buffer = false;
+      bool need_scalar_acc_buffer = false;
       Buffer clear_buffer_packed;
       Buffer clear_batch_pack_buffer;
+      Buffer scalar_acc_buffer;
       {
-        int vsize =
+        const auto *ext =
+            src_var_compressed.empty()
+                ? nullptr
+                : src_var_compressed.back()->dom->extent.as<IntImmNode>();
+        int preferred_vsize =
             Impl::GetPreferedVectorizedSize(clear_buffer->dtype, T.target);
-        if (vsize > 1 && !src_var_compressed.empty()) {
-          auto *ext = src_var_compressed.back()->dom->extent.as<IntImmNode>();
-          if (ext && ext->value >= vsize && ext->value % vsize == 0 &&
-              reduce::MakeCodegenReducer(op, vsize).has_value() &&
-              reduce::CanUsePackedRamp(src_indice_compressed.back(),
-                                       src_var_compressed.back()->var, vsize,
-                                       analyzer)) {
-            can_pack = true;
-            DataType vec_dtype = clear_buffer->dtype.with_lanes(vsize);
+        int vsize = ext ? reduce::PickPackVectorSize(ext->value, preferred_vsize)
+                        : 1;
+        if (vsize > 1 && !src_var_compressed.empty() && ext &&
+            ext->value >= vsize &&
+            reduce::SupportsPackedReduce(op, vsize) &&
+            reduce::CanUsePackedRamp(src_indice_compressed.back(),
+                                     src_var_compressed.back()->var, vsize,
+                                     analyzer)) {
+          can_pack = true;
+
+          int64_t inner_extent = ext->value;
+          PrimExpr packed_extent = Integer(inner_extent / vsize);
+          IterVar inner_var = src_var_compressed.back();
+          auto rvv_spec = reduce::TryRVVPackedFredSpec(op, vsize, T.target);
+          bool rvv_fred = rvv_spec.has_value();
+          bool single_chunk = inner_extent == vsize;
+          bool src_is_fragment =
+              GetPtrStorageScope(src_buffer->data) == "local.fragment";
+          bool mode_a = rvv_fred && single_chunk && !src_is_fragment;
+
+          Array<Stmt> local_body;
+          DataType vec_dtype = clear_buffer->dtype.with_lanes(vsize);
+          std::optional<Var> rvv_fred_init_var;
+          if (rvv_fred) {
+            DataType red_dtype =
+                reduce::RVVFredRedDtype(clear_buffer->dtype, rvv_spec.value());
+            Var init_var("rvv_fred_init", red_dtype);
+            rvv_fred_init_var = init_var;
+            local_body.push_back(Bind(
+                init_var,
+                reduce::MakeRVVFredInitVec(op, rvv_spec.value())));
+          }
+
+          if (mode_a) {
+            // Mode A: vle from global/local source + vfred in registers.
+            // Fragment sources use Mode B (logical indices are not yet lowered).
+            ICHECK(rvv_fred_init_var.has_value());
+            Array<PrimExpr> chunk_start =
+                reduce::ChunkStartIndices(src_indice_compressed, inner_var->var);
+            PrimExpr scalar = reduce::RVVFoldFromSrcChunk(
+                op, src_buffer, chunk_start, rvv_spec.value(),
+                rvv_fred_init_var.value());
+
+            Stmt reduce_local =
+                BufferStore(clear_buffer, scalar, red_indices);
+            for (int i = static_cast<int>(src_layout->OutputDim()) - 2; i >= 0;
+                 --i) {
+              reduce_local =
+                  For(src_var_compressed[i]->var, 0,
+                      src_var_compressed[i]->dom->extent, ForKind::kUnrolled,
+                      reduce_local, std::nullopt,
+                      {{tirx::attr::pragma_unroll_explicit, Bool(false)}});
+            }
+            local_body.push_back(reduce_local);
+          } else {
+            // Mode B/C: vertical fixed-vector accumulate in pack buffer, then
+            // horizontal fold (RVV vfred from pack, or tree fold fallback).
             clear_buffer_packed =
                 decl_buffer(red_layout->OutputShape(), vec_dtype,
                             clear_buffer->name + "_pack",
                             GetPtrStorageScope(clear_buffer->data));
             need_pack_buffer = true;
-
-            Array<Stmt> local_body;
 
             if (require_init ||
                 (need_duplicate && (op.type->isMax() || op.type->isMin() ||
@@ -441,23 +776,17 @@ template <typename Impl> struct ReduceLowerer {
                                                red_indices));
             }
 
-            const auto *ext_int =
-                as_const_int(src_var_compressed.back()->dom->extent);
-            int64_t inner_extent = *ext_int;
-            PrimExpr halved_extent = Integer(inner_extent / vsize);
+            PrimExpr ramp_base = Substitute(
+                src_indice_compressed.back(),
+                {{inner_var->var, inner_var->var * Integer(vsize)}});
+            Array<PrimExpr> packed_src_indices = src_indice_compressed;
+            packed_src_indices.Set(packed_src_indices.size() - 1,
+                                   Ramp(ramp_base, IntImm(DataType::Int(32), 1),
+                                        vsize));
 
-            IterVar inner_var = src_var_compressed.back();
-
-            PrimExpr ramp_base =
-                Substitute(src_indice_compressed.back(),
-                           {{inner_var->var, inner_var->var * Integer(2)}});
-            src_indice_compressed.Set(
-                src_indice_compressed.size() - 1,
-                Ramp(ramp_base, IntImm(DataType::Int(32), 1), vsize));
-
-            auto src_load = BufferLoad(src_buffer, src_indice_compressed);
+            auto src_load = BufferLoad(src_buffer, packed_src_indices);
             auto *src_writer = src_load.CopyOnWrite();
-            src_writer->dtype = src_buffer->dtype.with_lanes(vsize);
+            src_writer->dtype = vec_dtype;
 
             Stmt reduce_local = BufferStore(
                 clear_buffer_packed,
@@ -466,9 +795,13 @@ template <typename Impl> struct ReduceLowerer {
                                    src_load),
                 red_indices);
 
+            ForKind inner_kind = ForKind::kUnrolled;
+            if (TargetIsLLVMRVV(T.target)) {
+              inner_kind = ForKind::kSerial;
+            }
             reduce_local =
-                For(inner_var->var, 0, halved_extent, ForKind::kUnrolled,
-                    reduce_local, std::nullopt,
+                For(inner_var->var, 0, packed_extent, inner_kind, reduce_local,
+                    std::nullopt,
                     {{tirx::attr::pragma_unroll_explicit, Bool(false)}});
 
             for (int i = static_cast<int>(src_layout->OutputDim()) - 2; i >= 0;
@@ -481,40 +814,71 @@ template <typename Impl> struct ReduceLowerer {
             }
             local_body.push_back(reduce_local);
 
-            auto acc_vec = BufferLoad(clear_buffer_packed, red_indices);
-            auto lane0 = Shuffle::ExtractElement(acc_vec, 0);
-            auto lane1 = Shuffle::ExtractElement(acc_vec, 1);
-            auto scalar_result = reduce::MakeReduce(op, 1, lane0, lane1);
-            local_body.push_back(
-                BufferStore(clear_buffer, scalar_result, red_indices));
+            PrimExpr fold_scalar;
+            if (rvv_fred) {
+              ICHECK(rvv_fred_init_var.has_value());
+              fold_scalar = reduce::EmitPackedHorizontalFold(
+                  op, T.target, vsize, clear_buffer_packed, red_indices,
+                  rvv_fred_init_var.value());
+            } else {
+              PrimExpr vec = BufferLoad(clear_buffer_packed, red_indices);
+              vec = reduce::RVVApplyAbsIfNeeded(op, vec);
+              fold_scalar = reduce::FoldPackedVectorToScalar(op, vec);
+            }
+            Stmt fold_local =
+                BufferStore(clear_buffer, fold_scalar, red_indices);
+            local_body.push_back(fold_local);
+          }
 
+          if (local_body.size() == 1) {
+            stmts.push_back(local_body[0]);
+          } else {
             stmts.push_back(SeqStmt(local_body));
           }
         }
       }
 
       if (!can_pack) {
+        scalar_acc_buffer =
+            decl_buffer({1}, clear_buffer->dtype, clear_buffer->name + "_acc",
+                        GetPtrStorageScope(clear_buffer->data));
+        need_scalar_acc_buffer = true;
+
+        Array<Stmt> scalar_body;
         if (require_init ||
             (need_duplicate &&
              (op.type->isMax() || op.type->isMin() || op.type->isAbsMax()))) {
-          stmts.push_back(BufferStore(clear_buffer, reduce::MakeInitValue(op),
-                                      red_indices));
+          scalar_body.push_back(BufferStore(scalar_acc_buffer,
+                                            reduce::MakeInitValue(op), {0}));
+        } else {
+          scalar_body.push_back(
+              BufferStore(scalar_acc_buffer,
+                          BufferLoad(clear_buffer, red_indices), {0}));
         }
 
         Stmt reduce_local = BufferStore(
-            clear_buffer,
-            reduce::MakeReduce(op, 1, BufferLoad(clear_buffer, red_indices),
+            scalar_acc_buffer,
+            reduce::MakeReduce(op, 1, BufferLoad(scalar_acc_buffer, {0}),
                                BufferLoad(src_buffer, src_indice_compressed)),
-            red_indices);
+            {0});
 
         for (int i = static_cast<int>(src_layout->OutputDim()) - 1; i >= 0;
              --i) {
+          ForKind kind = ForKind::kUnrolled;
+          if (i == static_cast<int>(src_layout->OutputDim()) - 1 &&
+              TargetIsLLVMRVV(T.target)) {
+            kind = ForKind::kSerial;
+          }
           reduce_local = For(
-              src_var_compressed[i]->var, 0, src_var_compressed[i]->dom->extent,
-              ForKind::kUnrolled, reduce_local, std::nullopt,
+              src_var_compressed[i]->var, 0,
+              src_var_compressed[i]->dom->extent, kind, reduce_local,
+              std::nullopt,
               {{tirx::attr::pragma_unroll_explicit, Bool(false)}});
         }
-        stmts.push_back(reduce_local);
+        scalar_body.push_back(reduce_local);
+        scalar_body.push_back(BufferStore(
+            clear_buffer, BufferLoad(scalar_acc_buffer, {0}), red_indices));
+        stmts.push_back(SeqStmt(scalar_body));
       }
 
       auto src_thread = src_layout->ForwardThread(
@@ -762,6 +1126,9 @@ template <typename Impl> struct ReduceLowerer {
         if (need_pack_buffer) {
           body = SeqStmt({AllocBuffer(clear_buffer_packed), body});
         }
+        if (need_scalar_acc_buffer) {
+          body = SeqStmt({AllocBuffer(scalar_acc_buffer), body});
+        }
         if (need_batch_pack_buffer) {
           body = SeqStmt({AllocBuffer(clear_batch_pack_buffer), body});
         }
@@ -846,6 +1213,9 @@ template <typename Impl> struct ReduceLowerer {
       }
       if (need_pack_buffer) {
         body = SeqStmt({AllocBuffer(clear_buffer_packed), body});
+      }
+      if (need_scalar_acc_buffer) {
+        body = SeqStmt({AllocBuffer(scalar_acc_buffer), body});
       }
       return body;
     }

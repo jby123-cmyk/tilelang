@@ -40,6 +40,12 @@ def CPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.InjectSoftwarePipeline()(mod)
     mod = tilelang.transform.Simplify()(mod)
 
+    # CPU has no threads: a multi-axis T.Parallel nest is flattened with //,%
+    # broadcast indices that block LLVM vectorization. Serialize the outer
+    # axes so the innermost (unit-stride) axis becomes the vector lane. Must
+    # run before LayoutInference so the surviving inner loop is partitioned.
+    mod = tilelang.transform.SerializeOuterParallel()(mod)
+
     mod = tilelang.transform.LayoutInference()(mod)
     LayoutVisual(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
